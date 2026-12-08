@@ -6,4 +6,6 @@ python-jose[cryptography]>=3.3.0
 websockets>=12.0
 aiofiles>=23.2.0
 rich>=13.7.0
-mcp[cli]>=1.2.0
+# mcp 2.x removed mcp.server.fastmcp (renamed MCPServer); app/mcp/server.py would
+# fail to import and the /mcp endpoint would silently not mount.
+mcp[cli]>=1.2.0,<2
