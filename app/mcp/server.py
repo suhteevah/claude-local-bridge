@@ -1,7 +1,8 @@
 """MCP Server for Claude Local Bridge.
 
-Exposes local file operations as MCP tools with approval gating.
-Runs alongside the FastAPI HTTP server, sharing the same services.
+Exposes local file operations as MCP tools. Every gated operation goes through
+the GatedAccess module, which owns the approval-gating policy; the tools are
+thin adapters translating GatedAccessError into strings.
 
 Uses the FastMCP library for protocol handling.
 Transport: SSE (Server-Sent Events) for remote access from Claude web/mobile.
@@ -9,7 +10,6 @@ Transport: SSE (Server-Sent Events) for remote access from Claude web/mobile.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 from typing import Any, Optional
@@ -28,6 +28,7 @@ from app.models.schemas import (
 from app.services.approval_service import ApprovalService
 from app.services.audit_service import AuditService
 from app.services.file_service import FileService
+from app.services.gated_access import ApprovalRequired, DecisionTimeout, GatedAccess, GatedAccessError
 
 logger = logging.getLogger("bridge.mcp")
 
@@ -52,24 +53,24 @@ mcp = FastMCP(
 
 # ── Service references (set by init()) ────────────────────────────────────────
 
+_gate: Optional[GatedAccess] = None
 _file_svc: Optional[FileService] = None
 _approval_svc: Optional[ApprovalService] = None
 _audit_svc: Optional[AuditService] = None
-_notify_callback = None
 
 
 def init(
+    gate: GatedAccess,
     file_svc: FileService,
     approval_svc: ApprovalService,
     audit_svc: AuditService,
-    notify_callback=None,
 ):
     """Wire up services. Called once from main.py before the server starts."""
-    global _file_svc, _approval_svc, _audit_svc, _notify_callback
+    global _gate, _file_svc, _approval_svc, _audit_svc
+    _gate = gate
     _file_svc = file_svc
     _approval_svc = approval_svc
     _audit_svc = audit_svc
-    _notify_callback = notify_callback
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -92,19 +93,11 @@ async def browse_files(
         path: Subdirectory to list (omit to list all workspace roots).
         depth: How many levels deep to traverse (1-10, default 3).
     """
-    depth = max(1, min(10, depth))
-
-    def checker(p: str) -> bool:
-        return _approval_svc.is_approved(p, AccessLevel.READ)
-
     try:
-        nodes = _file_svc.list_tree(
-            root_path=path, max_depth=depth, approved_checker=checker
-        )
-    except PermissionError as e:
+        nodes = _gate.browse(path=path, depth=depth)
+    except GatedAccessError as e:
         return f"Error: {e}"
 
-    _audit_svc.log(AuditAction.LIST, path or "<all roots>")
     return _format_tree(nodes)
 
 
@@ -139,23 +132,6 @@ async def request_file_access(
     except ValueError:
         return f"Error: invalid access '{access}'. Use: read, write, read_write"
 
-    # Resolve path
-    try:
-        resolved = str(_file_svc.resolve_and_validate(path))
-    except PermissionError as e:
-        return f"Error: {e}"
-
-    # Check if already approved
-    existing = _approval_svc.get_approval_for(resolved, access_enum)
-    if existing:
-        return (
-            f"Already approved! Approval {existing.id} covers this path.\n"
-            f"  Scope: {existing.scope.value}\n"
-            f"  Access: {existing.access.value}\n"
-            f"  Expires: {existing.expires_at or 'never'}"
-        )
-
-    # Create request
     req = ApprovalRequest(
         path=path,
         scope=scope_enum,
@@ -163,24 +139,15 @@ async def request_file_access(
         reason=reason,
         ttl_minutes=ttl_minutes,
     )
-    approval = _approval_svc.create_request(req, resolved)
-    _audit_svc.log(AuditAction.APPROVAL_REQUESTED, resolved, detail=reason)
-
-    # Notify dashboard
-    if _notify_callback:
-        try:
-            await _notify_callback(approval)
-        except Exception:
-            pass
-
-    # Wait for decision
     try:
-        result = await _approval_svc.wait_for_decision(approval.id, timeout=300)
-    except asyncio.TimeoutError:
+        result = await _gate.request(req, wait=True, timeout=300)
+    except DecisionTimeout:
         return (
             "Timed out — the workspace owner did not respond within 5 minutes.\n"
             "Try again, or ask them to open the dashboard."
         )
+    except GatedAccessError as e:
+        return f"Error: {e}"
 
     if result.status == ApprovalStatus.APPROVED:
         return (
@@ -205,27 +172,11 @@ async def read_file(path: str) -> str:
         path: Path to the file to read.
     """
     try:
-        resolved = str(_file_svc.resolve_and_validate(path))
-    except PermissionError as e:
+        result = _gate.read(path)
+    except ApprovalRequired as e:
+        return f"{e}\nUse request_file_access to get approval first."
+    except GatedAccessError as e:
         return f"Error: {e}"
-
-    if not _approval_svc.is_approved(resolved, AccessLevel.READ):
-        _audit_svc.log(
-            AuditAction.READ, resolved, detail="DENIED — no approval", success=False
-        )
-        return (
-            f"No active read approval for {path}.\n"
-            f"Use request_file_access to get approval first."
-        )
-
-    try:
-        result = _file_svc.read_file(path)
-    except FileNotFoundError as e:
-        return f"Error: {e}"
-    except ValueError as e:
-        return f"Error: {e}"
-
-    _audit_svc.log(AuditAction.READ, resolved)
 
     header = f"── {result.path} ({result.size} bytes"
     if result.language:
@@ -253,31 +204,15 @@ async def write_file(
         create_if_missing: Create the file if it doesn't exist (default False).
         backup: Create a .bak backup before overwriting (default True).
     """
-    try:
-        resolved = str(_file_svc.resolve_and_validate(path))
-    except PermissionError as e:
-        return f"Error: {e}"
-
-    if not _approval_svc.is_approved(resolved, AccessLevel.WRITE):
-        _audit_svc.log(
-            AuditAction.WRITE, resolved, detail="DENIED — no approval", success=False
-        )
-        return (
-            f"No active write approval for {path}.\n"
-            f"Use request_file_access with access='write' first."
-        )
-
     req = FileWriteRequest(
         path=path, content=content, create_if_missing=create_if_missing, backup=backup
     )
     try:
-        result = _file_svc.write_file(req)
-    except (FileNotFoundError, PermissionError) as e:
+        result = _gate.write(req)
+    except ApprovalRequired as e:
+        return f"{e}\nUse request_file_access with access='{e.access.value}' first."
+    except GatedAccessError as e:
         return f"Error: {e}"
-
-    _audit_svc.log(
-        AuditAction.WRITE, resolved, detail=f"{result.bytes_written} bytes"
-    )
 
     msg = f"Wrote {result.bytes_written} bytes to {result.path}"
     if result.backup_path:

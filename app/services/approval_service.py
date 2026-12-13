@@ -1,13 +1,14 @@
 """Approval management service.
 
-Handles creating, resolving, checking, and expiring file-access approvals.
+Handles creating, deciding, checking, and expiring file-access approvals.
 Stores state in memory (easily swappable to SQLite or file-backed store).
 """
 
 from __future__ import annotations
 
-import fnmatch
 import asyncio
+import fnmatch
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -19,11 +20,23 @@ from app.models.schemas import (
     ApprovalRequest,
     ApprovalScope,
     ApprovalStatus,
+    AuditAction,
 )
+from app.services.audit_service import AuditService
+
+logger = logging.getLogger("bridge.approvals")
 
 
 class ApprovalService:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        audit: AuditService,
+        decision_notifier=None,
+    ) -> None:
+        self._audit = audit
+        # Async callback invoked with the resolved Approval after every
+        # decision, however the decision arrived (HTTP route or WebSocket).
+        self._decision_notifier = decision_notifier
         self._approvals: dict[str, Approval] = {}
         # Callbacks awaiting user decisions — maps approval_id → Future
         self._pending_futures: dict[str, asyncio.Future] = {}
@@ -53,10 +66,27 @@ class ApprovalService:
 
         return approval
 
-    # ── Resolve (user accepts / denies) ───────────────────────────────────
+    # ── Decide (the single decision seam) ─────────────────────────────────
 
-    def resolve(self, approval_id: str, decision: ApprovalDecision) -> Approval:
-        """Mark an approval as approved or denied."""
+    async def decide(self, approval_id: str, decision: ApprovalDecision) -> Approval:
+        """Apply a user decision — the one seam shared by every transport:
+        update the record, audit the outcome, unblock waiters, notify the
+        decision callback."""
+        approval = self._apply(approval_id, decision)
+
+        action = AuditAction.APPROVAL_GRANTED if decision.approved else AuditAction.APPROVAL_DENIED
+        self._audit.log(action, approval.resolved_path)
+
+        if self._decision_notifier is not None:
+            try:
+                await self._decision_notifier(approval)
+            except Exception:
+                logger.warning("decision notification failed for approval %s", approval.id)
+
+        return approval
+
+    def _apply(self, approval_id: str, decision: ApprovalDecision) -> Approval:
+        """Mark an approval as approved or denied and unblock waiters."""
         approval = self._approvals.get(approval_id)
         if not approval:
             raise KeyError(f"Approval {approval_id} not found")

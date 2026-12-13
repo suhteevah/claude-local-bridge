@@ -1,33 +1,26 @@
-"""File access endpoints — all gated behind approval checks."""
+"""File access endpoints — thin adapters over GatedAccess.
+
+Routes only translate: GatedAccessError in, HTTP status out. The policy lives
+in app/services/gated_access.py.
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query
 
 from app.middleware.auth import require_token
-from app.models.schemas import (
-    AccessLevel,
-    AuditAction,
-    FileNode,
-    FileReadResponse,
-    FileWriteRequest,
-    FileWriteResponse,
-)
-from app.services.approval_service import ApprovalService
-from app.services.audit_service import AuditService
-from app.services.file_service import FileService
+from app.models.schemas import FileNode, FileReadResponse, FileWriteRequest, FileWriteResponse
+from app.routers.errors import to_http
+from app.services.gated_access import GatedAccess, GatedAccessError
 
 router = APIRouter(prefix="/files", tags=["files"], dependencies=[Depends(require_token)])
 
-# These get injected at app startup via router.state or app.state
-_file_svc: FileService = None  # type: ignore
-_approval_svc: ApprovalService = None  # type: ignore
-_audit_svc: AuditService = None  # type: ignore
+_gate: GatedAccess = None  # type: ignore  (set at startup via init())
 
 
-def init(file_svc: FileService, approval_svc: ApprovalService, audit_svc: AuditService):
-    global _file_svc, _approval_svc, _audit_svc
-    _file_svc, _approval_svc, _audit_svc = file_svc, approval_svc, audit_svc
+def init(gate: GatedAccess):
+    global _gate
+    _gate = gate
 
 
 @router.get("/tree", response_model=list[FileNode])
@@ -36,64 +29,25 @@ async def list_tree(
     depth: int = Query(3, ge=1, le=10),
 ):
     """List the file tree. Nodes are annotated with approval status."""
-
-    def checker(p: str) -> bool:
-        return _approval_svc.is_approved(p, AccessLevel.READ)
-
     try:
-        nodes = _file_svc.list_tree(root_path=path, max_depth=depth, approved_checker=checker)
-    except PermissionError as e:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-
-    _audit_svc.log(AuditAction.LIST, path or "<all roots>")
-    return nodes
+        return _gate.browse(path=path, depth=depth)
+    except GatedAccessError as e:
+        raise to_http(e)
 
 
 @router.get("/read", response_model=FileReadResponse)
 async def read_file(path: str = Query(...)):
     """Read a file's contents. Requires an active READ approval."""
     try:
-        resolved = str(_file_svc.resolve_and_validate(path))
-    except PermissionError as e:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-
-    if not _approval_svc.is_approved(resolved, AccessLevel.READ):
-        _audit_svc.log(AuditAction.READ, resolved, detail="DENIED — no approval", success=False)
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"No active read approval for {path}. Request approval first via POST /approvals/request",
-        )
-
-    try:
-        result = _file_svc.read_file(path)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(e))
-
-    _audit_svc.log(AuditAction.READ, resolved)
-    return result
+        return _gate.read(path)
+    except GatedAccessError as e:
+        raise to_http(e)
 
 
 @router.put("/write", response_model=FileWriteResponse)
 async def write_file(req: FileWriteRequest):
     """Write content to a file. Requires an active WRITE or READ_WRITE approval."""
     try:
-        resolved = str(_file_svc.resolve_and_validate(req.path))
-    except PermissionError as e:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-
-    if not _approval_svc.is_approved(resolved, AccessLevel.WRITE):
-        _audit_svc.log(AuditAction.WRITE, resolved, detail="DENIED — no approval", success=False)
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"No active write approval for {req.path}. Request approval first.",
-        )
-
-    try:
-        result = _file_svc.write_file(req)
-    except (FileNotFoundError, PermissionError) as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
-
-    _audit_svc.log(AuditAction.WRITE, resolved, detail=f"{result.bytes_written} bytes")
-    return result
+        return _gate.write(req)
+    except GatedAccessError as e:
+        raise to_http(e, not_found_status=400)

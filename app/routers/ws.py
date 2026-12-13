@@ -1,7 +1,8 @@
 """WebSocket endpoint for real-time approval flow.
 
-The local dashboard (or terminal UI) connects here to receive approval requests
-and can send back decisions without polling.
+The local dashboard connects here to receive approval requests and send back
+decisions without polling. Decisions go through ApprovalService.decide() —
+the same seam as POST /approvals/{id}/decide.
 """
 
 from __future__ import annotations
@@ -25,19 +26,34 @@ def init(approval_svc: ApprovalService):
     _approval_svc = approval_svc
 
 
+async def _broadcast(payload: dict) -> None:
+    """Send a JSON payload to all connected clients, dropping dead sockets."""
+    text = json.dumps(payload)
+    for ws in list(_connected_clients):
+        try:
+            await ws.send_text(text)
+        except Exception:
+            # Dead socket: drop it. (discard, not -=: augmented assignment
+            # would make _connected_clients local → UnboundLocalError.)
+            _connected_clients.discard(ws)
+
+
 async def broadcast_approval_request(approval: Approval):
     """Push a new approval request to all connected dashboard clients."""
-    payload = json.dumps({
+    await _broadcast({
         "type": "approval_request",
         "data": approval.model_dump(mode="json"),
     })
-    disconnected = set()
-    for ws in _connected_clients:
-        try:
-            await ws.send_text(payload)
-        except Exception:
-            disconnected.add(ws)
-    _connected_clients -= disconnected
+
+
+async def broadcast_decision(approval: Approval):
+    """Push a resolved approval to all connected dashboard clients. Registered
+    as ApprovalService's decision notifier: every client sees a decision
+    however it was made (HTTP route or this WebSocket)."""
+    await _broadcast({
+        "type": "decision",
+        "data": approval.model_dump(mode="json"),
+    })
 
 
 @router.websocket("/ws/approvals")
@@ -62,15 +78,17 @@ async def ws_approvals(ws: WebSocket):
                     ttl_minutes=msg.get("ttl_minutes"),
                 )
                 try:
-                    result = _approval_svc.resolve(msg["approval_id"], decision)
+                    # Same decide() seam as POST /approvals/{id}/decide:
+                    # resolve + audit + unblock waiters + notify clients.
+                    result = await _approval_svc.decide(msg["approval_id"], decision)
                     await ws.send_text(json.dumps({
                         "type": "decision_result",
                         "data": result.model_dump(mode="json"),
                     }))
-                except KeyError as e:
+                except KeyError:
                     await ws.send_text(json.dumps({
                         "type": "error",
-                        "detail": str(e),
+                        "detail": "Approval not found",
                     }))
 
     except WebSocketDisconnect:

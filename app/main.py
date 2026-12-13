@@ -24,6 +24,7 @@ from app.routers import approvals, audit, files, ws
 from app.services.approval_service import ApprovalService
 from app.services.audit_service import AuditService
 from app.services.file_service import FileService
+from app.services.gated_access import GatedAccess
 
 
 def create_app(config: BridgeConfig) -> FastAPI:
@@ -49,21 +50,18 @@ def create_app(config: BridgeConfig) -> FastAPI:
     )
 
     # ── Services ──────────────────────────────────────────────────────────
-    approval_svc = ApprovalService()
-    file_svc = FileService(config)
     audit_svc = AuditService()
+    approval_svc = ApprovalService(audit=audit_svc, decision_notifier=ws.broadcast_decision)
+    file_svc = FileService(config)
+    # GatedAccess owns the approval-gating policy; routers/MCP tools adapt it.
+    gate = GatedAccess(file_svc, approval_svc, audit_svc, notify_callback=ws.broadcast_approval_request)
 
     # ── Auth ──────────────────────────────────────────────────────────────
     set_token(config.token)
 
     # ── Wire up HTTP routers ─────────────────────────────────────────────
-    files.init(file_svc, approval_svc, audit_svc)
-    approvals.init(
-        approval_svc,
-        file_svc,
-        audit_svc,
-        notify_callback=ws.broadcast_approval_request,
-    )
+    files.init(gate)
+    approvals.init(gate, approval_svc, audit_svc)
     audit.init(audit_svc)
     ws.init(approval_svc)
 
@@ -82,10 +80,10 @@ def create_app(config: BridgeConfig) -> FastAPI:
         from app.mcp.server import mcp as mcp_server, init as mcp_init
 
         mcp_init(
+            gate=gate,
             file_svc=file_svc,
             approval_svc=approval_svc,
             audit_svc=audit_svc,
-            notify_callback=ws.broadcast_approval_request,
         )
 
         # Mount the MCP SSE app as a sub-application
